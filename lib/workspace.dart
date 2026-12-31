@@ -5,12 +5,15 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'image_browser.dart';
 import 'live_connection.dart';
-import 'main.dart' show NasMark, canvas, navy, teal;
+import 'main.dart' show NasMark, navy, teal;
 import 'media_kind.dart';
 import 'nas_api.dart';
 import 'video_browser.dart';
 import 'transfers.dart';
 import 'transfer_page.dart';
+import 'settings_page.dart';
+import 'backup_network.dart';
+import 'app_preferences.dart';
 import 'package:flutter/services.dart';
 
 class NasWorkspace extends StatefulWidget {
@@ -28,6 +31,8 @@ class _NasWorkspaceState extends State<NasWorkspace>
   late final LiveConnection _live;
   ConnectionStateNas _status = ConnectionStateNas.connecting;
   int _tab = 0;
+  late final BackupNetworkMonitor _network;
+  bool _directoryWritable = false;
   int _revision = 0;
   int _identityRevision = 0;
   bool _shared = false;
@@ -48,19 +53,22 @@ class _NasWorkspaceState extends State<NasWorkspace>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _tab = PreferencesScope.read(context).startWithTransfers ? 2 : 0;
     _queue = Transfers(
       api.transferSession(),
       refresh: () {
         if (mounted && !_exiting && !_loading) unawaited(_load());
       },
     );
+    _queue.setReachable(false);
+    _network = BackupNetworkMonitor(_queue.networkChanged)..start();
     unawaited(_queue.initialize());
     _live = LiveConnection(
       open: api.liveSocket,
       onState: (status) {
         if (!mounted || _exiting) return;
         setState(() => _status = status);
-        if (status == ConnectionStateNas.online) _queue.wake();
+        _queue.setReachable(status == ConnectionStateNas.online);
         if (status == ConnectionStateNas.online && !_loading) {
           unawaited(_load());
         }
@@ -75,6 +83,8 @@ class _NasWorkspaceState extends State<NasWorkspace>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_exiting) return;
     if (state == AppLifecycleState.resumed) {
+      _queue.networkChanged({});
+      unawaited(_network.refresh());
       _queue.foreground(true);
       _live.start();
       if (_tab == 1) unawaited(_refreshIdentity());
@@ -94,6 +104,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
     if (preview != null && preview.isActive) {
       Navigator.of(context).removeRoute(preview);
     }
+    Navigator.of(context).popUntil((route) => route.isFirst);
     widget.onExit('会话已过期，请重新登录。');
   }
 
@@ -132,6 +143,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
       _listError = null;
     });
     try {
+      final folder = _path.lastOrNull?.id;
       final page = await api.list(
         _path.lastOrNull?.id,
         _shared,
@@ -143,6 +155,17 @@ class _NasWorkspaceState extends State<NasWorkspace>
         _entries.addAll(page.items);
         _cursor = page.cursor;
       });
+      if (!next && folder != null) {
+        bool writable = false;
+        try {
+          writable = await api.writable(folder);
+        } on Exception {
+          /* Read access is independent. */
+        }
+        if (mounted && revision == _revision && !_exiting) {
+          setState(() => _directoryWritable = writable);
+        }
+      }
     } catch (error) {
       if (!mounted || revision != _revision || _exiting) return;
       if (error is NasException && error.status == 401) {
@@ -160,6 +183,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
   void _navigate(VoidCallback change) {
     setState(() {
       change();
+      _directoryWritable = false;
       _entries.clear();
       _cursor = null;
     });
@@ -276,6 +300,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
 
   @override
   void dispose() {
+    _network.dispose();
     _queue.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _live.dispose();
@@ -300,7 +325,9 @@ class _NasWorkspaceState extends State<NasWorkspace>
             ? _files()
             : _tab == 1
             ? _account()
-            : TransferPage(queue: _queue);
+            : _tab == 2
+            ? TransferPage(queue: _queue)
+            : SettingsPage(queue: _queue);
         return Scaffold(
           appBar: wide
               ? null
@@ -333,6 +360,10 @@ class _NasWorkspaceState extends State<NasWorkspace>
                       icon: Icon(Icons.swap_vert),
                       label: '传输',
                     ),
+                    NavigationDestination(
+                      icon: Icon(Icons.settings_outlined),
+                      label: '设置',
+                    ),
                   ],
                 ),
           body: SafeArea(
@@ -344,7 +375,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
                         child: Column(
                           children: [
                             Container(
-                              color: Colors.white,
+                              color: Theme.of(context).colorScheme.surface,
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 26,
                                 vertical: 10,
@@ -378,10 +409,19 @@ class _NasWorkspaceState extends State<NasWorkspace>
 
   Widget _connection() {
     final (label, color) = switch (_status) {
-      ConnectionStateNas.online => ('已连接', teal),
-      ConnectionStateNas.connecting => ('连接中', navy),
+      ConnectionStateNas.online => (
+        '已连接',
+        Theme.of(context).colorScheme.primary,
+      ),
+      ConnectionStateNas.connecting => (
+        '连接中',
+        Theme.of(context).colorScheme.onSurface,
+      ),
       ConnectionStateNas.retrying => ('重连中', const Color(0xFF935510)),
-      ConnectionStateNas.paused => ('已暂停', navy),
+      ConnectionStateNas.paused => (
+        '已暂停',
+        Theme.of(context).colorScheme.onSurface,
+      ),
     };
     return ActionChip(
       avatar: Icon(Icons.circle, color: color, size: 10),
@@ -389,7 +429,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
         label,
         style: TextStyle(color: color, fontWeight: FontWeight.w600),
       ),
-      backgroundColor: canvas,
+      backgroundColor: Theme.of(context).colorScheme.surfaceContainer,
       tooltip: '重新连接 NAS',
       onPressed: _exiting ? null : _live.start,
     );
@@ -408,6 +448,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
           (0, '文件', Icons.folder_outlined),
           (1, '账号', Icons.person_outline),
           (2, '传输', Icons.swap_vert),
+          (3, '设置', Icons.settings_outlined),
         ])
           Padding(
             padding: const EdgeInsets.only(bottom: 6),
@@ -468,7 +509,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
                       style: _heading(context),
                     ),
                   ),
-                  if (_path.isNotEmpty)
+                  if (_path.isNotEmpty && _directoryWritable)
                     PopupMenuButton<String>(
                       tooltip: '上传',
                       icon: const Icon(Icons.upload_outlined),
@@ -479,7 +520,12 @@ class _NasWorkspaceState extends State<NasWorkspace>
                           _transfer(
                             () => action == 'files'
                                 ? _queue.addFiles(parent)
-                                : _queue.addRule(parent, label),
+                                : editBackupRule(
+                                    context,
+                                    _queue,
+                                    initialParent: parent,
+                                    initialLabel: label,
+                                  ),
                           ),
                         );
                       },

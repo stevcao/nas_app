@@ -264,6 +264,14 @@ class NasApi {
     );
   }
 
+  Future<bool> writable(String id) async {
+    final response = await _response(
+      '/api/v1/nodes/${Uri.encodeComponent(id)}',
+    );
+    await response.drain<void>();
+    return response.headers.value('X-Node-Writable') == 'true';
+  }
+
   Future<NasEntry?> childNamed(String parent, String name) async {
     String? cursor;
     do {

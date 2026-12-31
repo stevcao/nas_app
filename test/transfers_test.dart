@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nas_app/nas_api.dart';
 import 'package:nas_app/transfer_folders.dart';
 import 'package:nas_app/transfers.dart';
+import 'package:nas_app/backup_network.dart';
 import 'package:path/path.dart' as p;
 
 class LocalFolders extends TransferFolders {
@@ -95,7 +96,7 @@ void main() {
       await first.initialize();
       await first.addFiles('root', selected: [XFile(file.path)]);
       await eventually(
-        () => first.active == null && first.tasks.single['after'] != null,
+        () => !first.busy && first.tasks.single['after'] != null,
       );
       await first.toggle(first.tasks.single);
       first.dispose();
@@ -105,7 +106,7 @@ void main() {
       expect(again.tasks.single['state'], 'paused');
       await again.toggle(again.tasks.single);
       await eventually(
-        () => again.tasks.single['state'] == 'done' && again.active == null,
+        () => again.tasks.single['state'] == 'done' && !again.busy,
       );
       expect(db.creates, 1);
       expect(db.offsets, [0, blockSize]);
@@ -167,14 +168,37 @@ void main() {
         folders: LocalFolders([src.path, dest.path]),
       );
       await queue.initialize();
-      await queue.addRule(space.id, space.name);
+      queue.networkChanged({LinkType.other});
+      await queue.saveRule(
+        source: (await queue.folders.choose())!,
+        parent: space.id,
+        remote: space.name,
+        network: BackupNetwork.wifi,
+      );
+      expect(queue.tasks, isEmpty);
+      var switched = false;
+      queue.addListener(() {
+        if (!switched &&
+            queue.tasks.isNotEmpty &&
+            queue.tasks.first['offset'] == blockSize) {
+          switched = true;
+          queue.networkChanged({LinkType.other});
+        }
+      });
+      queue.networkChanged({LinkType.wifi});
+      await eventually(() => switched && !queue.busy);
+      expect(queue.tasks.single['state'], 'queued');
+      expect(queue.tasks.single['offset'], blockSize);
+      final oldSession = queue.tasks.single['session'];
+      queue.networkChanged({LinkType.wifi});
       await eventually(
         () =>
             queue.tasks.isNotEmpty &&
             queue.tasks.single['state'] == 'done' &&
-            queue.active == null,
+            !queue.busy,
       );
       await queue.scan();
+      expect(queue.tasks.single['session'], oldSession);
       expect(queue.tasks.length, 1);
       final album = await api.childNamed(space.id, '相册');
       final year = await api.childNamed(album!.id, '2026');
@@ -190,7 +214,7 @@ void main() {
         }
       });
       await queue.enqueueDownload(entry, parts);
-      await eventually(() => paused && queue.active == null);
+      await eventually(() => paused && !queue.busy);
       expect(queue.tasks.last['offset'], blockSize);
       queue.dispose();
       final again = Transfers(
@@ -200,10 +224,11 @@ void main() {
       );
       addTearDown(again.dispose);
       await again.initialize();
+      again.networkChanged({LinkType.wifi});
       expect(again.tasks.last['state'], 'paused');
       await again.toggle(again.tasks.last);
       await eventually(
-        () => again.tasks.last['state'] == 'done' && again.active == null,
+        () => again.tasks.last['state'] == 'done' && !again.busy,
       );
       expect(
         await sha256
@@ -227,12 +252,12 @@ void main() {
       await file.writeAsString('local edit');
       await again.scan();
       await eventually(
-        () => again.tasks.last['state'] == 'conflict' && again.active == null,
+        () => again.tasks.last['state'] == 'conflict' && !again.busy,
       );
       final (target, latest) = await again.conflictTarget(again.tasks.last);
       await again.replace(again.tasks.last, target, latest);
       await eventually(
-        () => again.tasks.last['state'] == 'done' && again.active == null,
+        () => again.tasks.last['state'] == 'done' && !again.busy,
       );
       final verified = File(p.join(temp.path, 'verified'));
       await api.download(entry, verified);

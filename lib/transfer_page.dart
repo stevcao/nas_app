@@ -60,49 +60,6 @@ class TransferPage extends StatelessWidget {
         if (!queue.ready && queue.notice == null)
           const LinearProgressIndicator(),
         if (queue.notice != null) Text(queue.notice!),
-        Card(
-          child: ListTile(
-            leading: const Icon(Icons.drive_folder_upload_outlined),
-            title: const Text('下载目录'),
-            subtitle: Text(queue.destination?['label'] ?? '选择保存 NAS 文件的位置'),
-            trailing: const Icon(Icons.edit_outlined),
-            onTap: queue.ready
-                ? () => _action(context, () async {
-                    await queue.chooseDestination();
-                  })
-                : null,
-          ),
-        ),
-        const SizedBox(height: 16),
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                '自动上传',
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
-            ),
-            TextButton(
-              onPressed: queue.ready && queue.rules.isNotEmpty
-                  ? () => _action(context, queue.scan)
-                  : null,
-              child: const Text('立即扫描'),
-            ),
-          ],
-        ),
-        if (queue.rules.isEmpty) const Text('进入 NAS 目标目录，点上传菜单，选择「添加自动上传目录」。'),
-        for (final rule in queue.rules)
-          Card(
-            child: SwitchListTile(
-              title: Text(rule['source']['label']),
-              subtitle: Text(
-                '上传至 ${rule['remote']}${rule['error'] == null ? '' : '\n${rule['error']}'}',
-              ),
-              value: rule['enabled'] == true,
-              onChanged: (_) => _action(context, () => queue.toggleRule(rule)),
-            ),
-          ),
-        const SizedBox(height: 20),
         Text('传输队列', style: Theme.of(context).textTheme.titleLarge),
         if (queue.tasks.isEmpty)
           const Padding(
@@ -116,7 +73,7 @@ class TransferPage extends StatelessWidget {
 
   Widget _task(BuildContext context, Json t) {
     final state = t['state'];
-    final active = queue.active == t['id'];
+    final active = queue.isActive(t);
     final finished = state == 'done' || state == 'skipped';
     final label = switch (state) {
       'done' => '已完成',
@@ -127,6 +84,8 @@ class TransferPage extends StatelessWidget {
       _ =>
         active
             ? '传输中'
+            : queue.waitingForNetwork(t)
+            ? '等待备份网络'
             : t['after'] != null
             ? '等待重连'
             : '等待中',

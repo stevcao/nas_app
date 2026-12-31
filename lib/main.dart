@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'nas_api.dart';
 import 'workspace.dart';
+import 'app_preferences.dart';
 
 const navy = Color(0xFF132837);
 const teal = Color(0xFF006F62);
@@ -12,27 +13,56 @@ const canvas = Color(0xFFF4F7F8);
 
 void main() => runApp(const NasApp());
 
-class NasApp extends StatelessWidget {
+class NasApp extends StatefulWidget {
   const NasApp({super.key});
+
+  @override
+  State<NasApp> createState() => _NasAppState();
+}
+
+class _NasAppState extends State<NasApp> {
+  final prefs = AppPreferences();
+  @override
+  void initState() {
+    super.initState();
+    unawaited(prefs.restore());
+  }
 
   @override
   Widget build(BuildContext context) {
     final colors = ColorScheme.fromSeed(
       seedColor: teal,
     ).copyWith(primary: teal, surface: Colors.white, onSurface: navy);
-    return MaterialApp(
-      title: 'NAS 存储',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: colors,
-        scaffoldBackgroundColor: canvas,
-        inputDecorationTheme: const InputDecorationTheme(
-          border: OutlineInputBorder(),
-          filled: true,
-          fillColor: Colors.white,
+    return PreferencesScope(
+      preferences: prefs,
+      child: ListenableBuilder(
+        listenable: prefs,
+        builder: (context, _) => MaterialApp(
+          themeMode: prefs.theme,
+          darkTheme: ThemeData(
+            colorScheme: ColorScheme.fromSeed(
+              seedColor: teal,
+              brightness: Brightness.dark,
+            ),
+            inputDecorationTheme: const InputDecorationTheme(
+              border: OutlineInputBorder(),
+              filled: true,
+            ),
+          ),
+          title: 'NAS 存储',
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            colorScheme: colors,
+            scaffoldBackgroundColor: canvas,
+            inputDecorationTheme: const InputDecorationTheme(
+              border: OutlineInputBorder(),
+              filled: true,
+              fillColor: Colors.white,
+            ),
+          ),
+          home: const AccessPage(),
         ),
       ),
-      home: const AccessPage(),
     );
   }
 }
@@ -198,7 +228,9 @@ class _AccessPageState extends State<AccessPage> {
                                 ? '输入存储服务地址。设备需要能访问 NAS 所在的局域网。'
                                 : api.server.toString(),
                             style: TextStyle(
-                              color: navy.withValues(alpha: .72),
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onSurfaceVariant,
                             ),
                           ),
                           if (connecting &&
@@ -403,7 +435,7 @@ class NasMark extends StatelessWidget {
       Text(
         'NAS 存储',
         style: TextStyle(
-          color: dark ? Colors.white : navy,
+          color: dark ? Colors.white : Theme.of(context).colorScheme.onSurface,
           fontSize: 21,
           fontWeight: FontWeight.w800,
         ),

@@ -11,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 import 'nas_api.dart';
 import 'transfer_folders.dart';
+import 'backup_network.dart';
 
 const blockSize = 4 * 1024 * 1024;
 
@@ -30,9 +31,51 @@ class Transfers extends ChangeNotifier {
   final history = <String, dynamic>{};
   Json? destination;
   String? notice;
-  bool ready = false, closed = false, _running = false, _scanning = false;
+  bool ready = false, closed = false, _scanning = false;
+  bool _rescan = false;
+  int downloadLimit = 2;
+  Set<LinkType> _links = {};
+  final _active = <String, Json>{};
+  bool isActive(Json t) => _active.containsKey(t['id']);
+  bool get busy => _active.isNotEmpty;
+  BackupNetwork get defaultNetwork => Platform.isAndroid || Platform.isIOS
+      ? BackupNetwork.wifi
+      : BackupNetwork.lan;
+  bool allows(Json rule) => _reachable && policyOf(rule).allows(_links);
+  bool waitingForNetwork(Json t) {
+    final rule = rules.where((r) => r['id'] == t['rule']).firstOrNull;
+    return rule != null && rule['enabled'] == true && !allows(rule);
+  }
+
+  bool _eligible(Json t) {
+    if (t['rule'] == null) return true;
+    final rule = rules.where((r) => r['id'] == t['rule']).firstOrNull;
+    return rule != null && rule['enabled'] == true && allows(rule);
+  }
+
+  void networkChanged(Set<LinkType> links) {
+    if (closed || setEquals(links, _links)) return;
+    _links = Set.of(links);
+    _notify();
+    wake();
+  }
+
+  Future<void> setDownloadLimit(int value) async {
+    RangeError.checkValueInInterval(value, 1, 4);
+    downloadLimit = value;
+    await _save();
+    unawaited(_work());
+  }
+
   bool _foreground = true;
-  String? active;
+  bool _reachable = true;
+  void setReachable(bool value) {
+    if (closed || _reachable == value) return;
+    _reachable = value;
+    if (value) wake();
+    _notify();
+  }
+
   Timer? _timer;
   Future<void> _writes = Future.value();
   Completer<void>? _workerIdle;
@@ -57,6 +100,10 @@ class Transfers extends ChangeNotifier {
         rules.addAll(List<Json>.from(state['rules']));
         history.addAll(state['history']);
         destination = state['destination'];
+        downloadLimit = (state['downloadLimit'] as int? ?? 2).clamp(1, 4);
+        for (final rule in rules) {
+          rule.putIfAbsent('network', () => BackupNetwork.any.name);
+        }
       }
       if (closed) return;
       ready = true;
@@ -84,6 +131,7 @@ class Transfers extends ChangeNotifier {
       'rules': rules,
       'history': history,
       'destination': destination,
+      'downloadLimit': downloadLimit,
     });
     final write = _writes.then((_) async {
       final staging = File(p.join(_cache.path, 'queue.tmp'));
@@ -137,36 +185,101 @@ class Transfers extends ChangeNotifier {
     return true;
   }
 
-  Future<void> addRule(String parent, String remote) async {
-    final source = await folders.choose();
-    if (source == null || closed) return;
+  Future<void> saveRule({
+    Json? previous,
+    required Json source,
+    required String parent,
+    required String remote,
+    required BackupNetwork network,
+  }) async {
+    if (closed || !ready) return;
     if (destination != null && _sameRoot(source, destination!)) {
-      throw const NasException('自动上传源目录与下载目录重叠。');
+      throw const NasException('备份目录与下载目录重叠。');
     }
-    final existing = rules
-        .where(
-          (r) =>
-              r['parent'] == parent && r['source']['label'] == source['label'],
-        )
-        .firstOrNull;
-    if (existing != null) {
-      existing['source'] = source;
-      for (final t in tasks.where((t) => t['rule'] == existing['id'])) {
-        t['source'] = source;
-      }
-      await _save();
-      await scan();
-      return;
+    if (!await api.writable(parent)) {
+      throw const NasException('该 NAS 目录没有写入权限。');
     }
-    rules.add({
-      'id': _uuid.v4(),
+    if (closed) return;
+    if (previous != null && !rules.contains(previous)) {
+      throw const NasException('备份项已移除。');
+    }
+    if (rules.any(
+      (r) =>
+          r != previous &&
+          r['parent'] == parent &&
+          r['source']['label'] == source['label'],
+    )) {
+      throw const NasException('已存在相同的备份源和目标。');
+    }
+    final changed =
+        previous != null &&
+        (previous['source']['label'] != source['label'] ||
+            previous['parent'] != parent);
+    final enabled = previous?['enabled'] ?? true;
+    if (changed) _retire(previous);
+    final rule = previous != null && !changed
+        ? previous
+        : <String, dynamic>{'id': _uuid.v4(), 'enabled': enabled};
+    rule.addAll({
+      'source': source,
       'parent': parent,
       'remote': remote,
-      'source': source,
-      'enabled': true,
+      'network': network.name,
     });
+    for (final t in tasks.where((t) => t['rule'] == rule['id'])) {
+      t['source'] = source;
+    }
+    if (!rules.contains(rule)) rules.add(rule);
     await _save();
-    await scan();
+    if (changed) await _cleanRetired(previous);
+    wake();
+  }
+
+  void _retire(Json rule) {
+    rule['enabled'] = false;
+    rules.remove(rule);
+    for (final task in tasks.where(
+      (t) => t['rule'] == rule['id'] && t['state'] != 'done',
+    )) {
+      task['state'] = 'skipped';
+    }
+    history.removeWhere((k, v) => (jsonDecode(k) as List).first == rule['id']);
+  }
+
+  Future<void> removeRule(Json rule) async {
+    _retire(rule);
+    await _save();
+    await _cleanRetired(rule);
+  }
+
+  Future<void> _cleanRetired(Json rule) async {
+    for (final task
+        in tasks
+            .where(
+              (t) =>
+                  t['rule'] == rule['id'] &&
+                  !isActive(t) &&
+                  t['state'] == 'skipped',
+            )
+            .toList()) {
+      await _discardRetired(task);
+    }
+  }
+
+  Future<void> _discardRetired(Json t) async {
+    if (!closed && t['session'] != null) {
+      try {
+        await api.abandonUpload(t['session']);
+      } on Exception {
+        // Offline reservations also expire on the NAS.
+      }
+    }
+    try {
+      final file = _data(t);
+      if (await file.exists()) await file.delete();
+    } on FileSystemException {
+      notice = '暂存文件清理失败。';
+    }
   }
 
   Future<void> toggleRule(Json rule) async {
@@ -245,11 +358,15 @@ class Transfers extends ChangeNotifier {
   }
 
   Future<void> scan() async {
-    if (closed || !ready || !_foreground || _scanning) return;
+    if (closed || !ready || !_foreground) return;
+    if (_scanning) {
+      _rescan = true;
+      return;
+    }
     _scanning = true;
     try {
       for (final rule in List.of(rules)) {
-        if (rule['enabled'] != true) continue;
+        if (rule['enabled'] != true || !allows(rule)) continue;
         try {
           final files = await folders.files(
             rule['source'],
@@ -258,7 +375,12 @@ class Transfers extends ChangeNotifier {
           if (closed) return;
           rule.remove('error');
           for (final file in files) {
-            if (closed || rule['enabled'] != true || !_foreground) break;
+            if (closed ||
+                rule['enabled'] != true ||
+                !allows(rule) ||
+                !_foreground) {
+              break;
+            }
             final parts = checkedParts(List<String>.from(file['parts']));
             final key = jsonEncode([rule['id'], parts]);
             final previous = history[key];
@@ -303,74 +425,96 @@ class Transfers extends ChangeNotifier {
     } finally {
       _scanning = false;
       unawaited(_work());
+      if (_rescan) {
+        _rescan = false;
+        unawaited(scan());
+      }
     }
   }
 
   void _check(Json t) {
-    if (closed || !_foreground || t['state'] != 'queued') throw _Stopped();
+    if (closed || !_foreground || t['state'] != 'queued' || !_eligible(t)) {
+      throw _Stopped();
+    }
   }
 
   Future<void> _work() async {
-    if (closed || !ready || !_foreground || _running) return;
-    _running = true;
-    _workerIdle = Completer<void>();
+    if (closed || !ready || !_foreground) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    for (final t in List.of(tasks)) {
+      if (closed || !_foreground) break;
+      if (isActive(t) ||
+          t['state'] != 'queued' ||
+          !_eligible(t) ||
+          (t['after'] ?? 0) > now) {
+        continue;
+      }
+      final sameKind = _active.values.where((a) => a['kind'] == t['kind']);
+      if (sameKind.length >= (t['kind'] == 'download' ? downloadLimit : 1)) {
+        continue;
+      }
+      // Serialize writes to the same visible destination, including case aliases.
+      if (t['kind'] == 'download' &&
+          sameKind.any(
+            (a) =>
+                a['destination']['label'] == t['destination']['label'] &&
+                (a['parts'] as List).join('/').toLowerCase() ==
+                    (t['parts'] as List).join('/').toLowerCase(),
+          )) {
+        continue;
+      }
+      if (_active.isEmpty) _workerIdle = Completer<void>();
+      _active[t['id']] = t;
+      unawaited(_run(t));
+    }
+  }
+
+  Future<void> _run(Json t) async {
+    _notify();
     try {
-      while (!closed && _foreground) {
-        final now = DateTime.now().millisecondsSinceEpoch;
-        final t = tasks
-            .where((t) => t['state'] == 'queued' && (t['after'] ?? 0) <= now)
-            .firstOrNull;
-        if (t == null) break;
-        active = t['id'];
-        _notify();
-        try {
-          if (t['kind'] == 'upload') {
-            await _upload(t);
-          } else {
-            await _download(t);
-          }
-          if (closed) return;
-          t['state'] = 'done';
-          t.remove('error');
-          await _save();
-          final file = _data(t);
-          try {
-            if (await file.exists()) await file.delete();
-          } on FileSystemException {
-            notice = '传输已完成，清理本地暂存文件失败。';
-          }
-          if (!closed) refresh?.call();
-        } on _Stopped {
-          /* Queue state already records the requested pause. */
-        } catch (e) {
-          if (closed) return;
-          if (t['state'] != 'paused') {
-            final status = e is NasException ? e.status : null;
-            final transient =
-                e is SocketException ||
-                e is TimeoutException ||
-                e is HttpException ||
-                status == 429 ||
-                (status != null && status >= 500);
-            t['error'] = _message(e);
-            final conflict =
-                t['kind'] == 'upload' && (status == 409 || status == 412);
-            t['state'] = transient
-                ? 'queued'
-                : (conflict ? 'conflict' : 'error');
-            if (transient) {
-              t['after'] = DateTime.now().millisecondsSinceEpoch + 30000;
-            }
-            await _save();
-          }
-        } finally {
-          active = null;
-          _notify();
+      if (t['kind'] == 'upload') {
+        await _upload(t);
+      } else {
+        await _download(t);
+      }
+      if (closed || t['state'] == 'skipped') return;
+      t['state'] = 'done';
+      t.remove('error');
+      await _save();
+      final file = _data(t);
+      try {
+        if (await file.exists()) await file.delete();
+      } on FileSystemException {
+        notice = '传输已完成，清理本地暂存文件失败。';
+      }
+      if (!closed) refresh?.call();
+    } on _Stopped {
+      /* Queue state already records the requested pause. */
+    } catch (e) {
+      if (closed) return;
+      if (t['state'] == 'queued') {
+        final status = e is NasException ? e.status : null;
+        final transient =
+            e is SocketException ||
+            e is TimeoutException ||
+            e is HttpException ||
+            status == 429 ||
+            (status != null && status >= 500);
+        t['error'] = _message(e);
+        final conflict =
+            t['kind'] == 'upload' && (status == 409 || status == 412);
+        t['state'] = transient ? 'queued' : (conflict ? 'conflict' : 'error');
+        if (transient) {
+          t['after'] = DateTime.now().millisecondsSinceEpoch + 30000;
         }
+        await _save();
       }
     } finally {
-      _running = false;
-      _workerIdle?.complete();
+      if (t['state'] == 'skipped') await _discardRetired(t);
+      _active.remove(t['id']);
+      if (_active.isEmpty) _workerIdle?.complete();
+      _notify();
+      unawaited(_work());
     }
   }
 
@@ -519,7 +663,7 @@ class Transfers extends ChangeNotifier {
   }
 
   Future<void> skip(Json t) async {
-    if (active == t['id']) return;
+    if (isActive(t)) return;
     if (t['session'] != null) {
       try {
         await api.abandonUpload(t['session']);
