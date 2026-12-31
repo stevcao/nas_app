@@ -4,19 +4,22 @@ import 'dart:io';
 import 'dart:typed_data';
 
 class NasException implements Exception {
-  const NasException(this.message, [this.status]);
+  const NasException(this.message, [this.status, this.code]);
   final String message;
   final int? status;
+  final String? code;
   @override
   String toString() => message;
 }
 
 class Account {
   Account.fromJson(Map<String, dynamic> data)
-    : name = data['display_name'] as String,
+    : id = data['user_id'] as String? ?? data['username'] as String,
+      name = data['display_name'] as String,
       username = data['username'] as String,
       csrf = data['csrf_token'] as String;
   final String name;
+  final String id;
   final String username;
   final String csrf;
 }
@@ -83,6 +86,10 @@ class NasApi {
   String? _session;
   Account? account;
 
+  NasApi transferSession() => NasApi(server)
+    ..account = account
+    .._session = _session;
+
   Map<String, String> _headers() => {
     if (_session case final session?) 'Cookie': '$_sessionName=$session',
     if (account case final user?) 'X-CSRF-Token': user.csrf,
@@ -91,7 +98,10 @@ class NasApi {
   Future<HttpClientResponse> _response(
     String path, {
     String method = 'GET',
-    Map<String, String>? body,
+    Map<String, Object?>? body,
+    List<int>? bytes,
+    Map<String, String> extraHeaders = const {},
+    Duration timeout = _timeout,
     Map<String, String>? query,
     String? range,
   }) async {
@@ -99,13 +109,19 @@ class NasApi {
     final request = await _http.openUrl(method, uri).timeout(_timeout);
     request.followRedirects = false;
     _headers().forEach(request.headers.set);
+    extraHeaders.forEach(request.headers.set);
     if (range != null) request.headers.set(HttpHeaders.rangeHeader, range);
     if (body != null) {
       request.headers.contentType = ContentType.json;
       request.write(jsonEncode(body));
     }
+    if (bytes != null) {
+      request.headers.contentType = ContentType.binary;
+      request.contentLength = bytes.length;
+      request.add(bytes);
+    }
     final response = await request.close().timeout(
-      _timeout,
+      timeout,
       onTimeout: () {
         request.abort();
         throw TimeoutException('NAS 请求超时');
@@ -113,15 +129,17 @@ class NasApi {
     );
     if (response.statusCode < 200 || response.statusCode >= 300) {
       var message = 'NAS 请求失败（${response.statusCode}）';
+      String? code;
       try {
         final error = jsonDecode(await _text(response));
         if (error is Map && error['message'] is String) {
           message = error['message'] as String;
+          code = error['code'] as String?;
         }
       } on FormatException {
         // A proxy may respond with a plain text or HTML error.
       }
-      throw NasException(message, response.statusCode);
+      throw NasException(message, response.statusCode, code);
     }
     return response;
   }
@@ -236,6 +254,102 @@ class NasApi {
       '/api/v1/nodes/${Uri.encodeComponent(item.id)}/content',
     );
     await response.timeout(_timeout).pipe(target.openWrite());
+  }
+
+  Future<(NasEntry, String)> node(String id) async {
+    final response = await _response('/api/v1/nodes/$id');
+    return (
+      NasEntry.fromJson(jsonDecode(await _text(response))),
+      response.headers.value('etag')!,
+    );
+  }
+
+  Future<NasEntry?> childNamed(String parent, String name) async {
+    String? cursor;
+    do {
+      final page = await list(parent, false, cursor);
+      for (final child in page.items) {
+        if (child.name == name) return child;
+      }
+      cursor = page.cursor;
+    } while (cursor != null);
+    return null;
+  }
+
+  Future<String> ensureDirectory(String parent, String name) async {
+    final existing = await childNamed(parent, name);
+    if (existing == null) {
+      try {
+        final response = await _response(
+          '/api/v1/nodes/$parent/children',
+          method: 'POST',
+          body: {'name': name},
+        );
+        return jsonDecode(await _text(response))['id'] as String;
+      } on NasException catch (e) {
+        if (e.status != 409) rethrow;
+      }
+    }
+    final child = existing ?? await childNamed(parent, name);
+    if (child == null || !child.directory) {
+      throw const NasException('同名条目不是目录。', 409);
+    }
+    return child.id;
+  }
+
+  Future<Map<String, dynamic>> beginUpload(
+    String target,
+    String? name,
+    int size,
+    String digest,
+    String key,
+    String? etag,
+  ) async {
+    final response = await _response(
+      '/api/v1/nodes/$target/uploads',
+      method: 'POST',
+      extraHeaders: {
+        'Idempotency-Key': key,
+        if (etag != null) 'If-Match': etag,
+      },
+      body: {
+        if (name != null) 'name': name,
+        'size_bytes': size,
+        'sha256': digest,
+      },
+    );
+    return jsonDecode(await _text(response));
+  }
+
+  Future<Map<String, dynamic>> uploadStatus(String id) async =>
+      await _json('/uploads/$id');
+
+  Future<int> appendChunk(String id, int offset, List<int> data) async {
+    final response = await _response(
+      '/api/v1/uploads/$id',
+      method: 'PATCH',
+      bytes: data,
+      extraHeaders: {'Upload-Offset': '$offset'},
+      timeout: const Duration(minutes: 2),
+    );
+    return jsonDecode(await _text(response))['offset'] as int;
+  }
+
+  Future<(NasEntry, String)> finishUpload(String id) async {
+    final response = await _response(
+      '/api/v1/uploads/$id/complete',
+      method: 'POST',
+      timeout: const Duration(minutes: 15),
+    );
+    return (
+      NasEntry.fromJson(jsonDecode(await _text(response))),
+      response.headers.value('etag')!,
+    );
+  }
+
+  Future<void> abandonUpload(String id) async {
+    final response = await _response('/api/v1/uploads/$id', method: 'DELETE');
+    await response.drain<void>();
   }
 
   Future<HttpClientResponse> mediaResponse(

@@ -1,11 +1,6 @@
 import 'dart:async';
-import 'dart:io';
 
-import 'package:cross_file/cross_file.dart';
-import 'package:file_selector/file_selector.dart' show getSaveLocation;
 import 'package:flutter/material.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:share_plus/share_plus.dart' show SharePlus, ShareParams;
 import 'package:url_launcher/url_launcher.dart';
 
 import 'image_browser.dart';
@@ -14,6 +9,9 @@ import 'main.dart' show NasMark, canvas, navy, teal;
 import 'media_kind.dart';
 import 'nas_api.dart';
 import 'video_browser.dart';
+import 'transfers.dart';
+import 'transfer_page.dart';
+import 'package:flutter/services.dart';
 
 class NasWorkspace extends StatefulWidget {
   const NasWorkspace({super.key, required this.api, required this.onExit});
@@ -36,7 +34,8 @@ class _NasWorkspaceState extends State<NasWorkspace>
   bool _loading = false;
   bool _identityBusy = false;
   bool _exiting = false;
-  bool _downloadBusy = false;
+  late final Transfers _queue;
+  bool _selecting = false;
   bool? _wechat;
   String? _listError;
   String? _identityError;
@@ -49,11 +48,19 @@ class _NasWorkspaceState extends State<NasWorkspace>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _queue = Transfers(
+      api.transferSession(),
+      refresh: () {
+        if (mounted && !_exiting && !_loading) unawaited(_load());
+      },
+    );
+    unawaited(_queue.initialize());
     _live = LiveConnection(
       open: api.liveSocket,
       onState: (status) {
         if (!mounted || _exiting) return;
         setState(() => _status = status);
+        if (status == ConnectionStateNas.online) _queue.wake();
         if (status == ConnectionStateNas.online && !_loading) {
           unawaited(_load());
         }
@@ -68,10 +75,12 @@ class _NasWorkspaceState extends State<NasWorkspace>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_exiting) return;
     if (state == AppLifecycleState.resumed) {
+      _queue.foreground(true);
       _live.start();
       if (_tab == 1) unawaited(_refreshIdentity());
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
+      _queue.foreground(false);
       _live.pause();
     }
   }
@@ -79,6 +88,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
   void _expired() {
     if (!mounted || _exiting) return;
     _exiting = true;
+    _queue.foreground(false);
     _live.dispose();
     final preview = _previewRoute;
     if (preview != null && preview.isActive) {
@@ -212,6 +222,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
 
   Future<void> _logout() async {
     setState(() => _exiting = true);
+    _queue.foreground(false);
     String? notice;
     try {
       await api.signOut();
@@ -229,68 +240,43 @@ class _NasWorkspaceState extends State<NasWorkspace>
     ..hideCurrentSnackBar()
     ..showSnackBar(SnackBar(content: Text(message)));
 
-  Future<void> _download(NasEntry item, BuildContext anchor) async {
-    if (_downloadBusy) return;
-    final box = anchor.findRenderObject() as RenderBox?;
-    final origin = box == null
-        ? null
-        : box.localToGlobal(Offset.zero) & box.size;
-    final desktop = Platform.isMacOS || Platform.isWindows;
-    // Keep NAS names from becoming local paths or reserved filename characters.
-    var name = item.name
-        .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '_')
-        .replaceAll(RegExp(r'[. ]+$'), '');
-    if (name.isEmpty || name == '.' || name == '..') name = 'NAS 文件';
-    if (RegExp(
-      r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)',
-      caseSensitive: false,
-    ).hasMatch(name)) {
-      name = '_$name';
+  Future<void> _transfer(
+    Future<void> Function() action, {
+    bool showQueue = true,
+  }) async {
+    if (_selecting || _exiting) return;
+    if (!_queue.ready) {
+      _message(_queue.notice ?? '传输队列正在加载。');
+      return;
     }
-    setState(() => _downloadBusy = true);
-    Directory? scratch;
-    var handedOff = false;
+    setState(() => _selecting = true);
     try {
-      final save = desktop ? await getSaveLocation(suggestedName: name) : null;
-      if ((desktop && save == null) || !mounted || _exiting) return;
-      scratch = await (await getTemporaryDirectory()).createTemp(
-        'nas-download-',
-      );
-      final file = File('${scratch.path}${Platform.pathSeparator}$name');
-      _message('正在下载 ${item.name}…');
-      await api.download(item, file);
-      if (!mounted || _exiting) return;
-      if (save != null) {
-        await file.copy(save.path);
-        if (mounted) _message('已保存 ${item.name}');
-      } else {
-        handedOff = true;
-        await SharePlus.instance.share(
-          ShareParams(files: [XFile(file.path)], sharePositionOrigin: origin),
-        );
-      }
+      await action();
+      if (mounted && !_exiting && showQueue) _select(2);
     } catch (error) {
       if (mounted) {
-        if (error is NasException && error.status == 401) {
-          _expired();
-        } else {
-          _message(showError(error));
-        }
+        _message(
+          error is PlatformException
+              ? error.message ?? '无法访问目录'
+              : showError(error),
+        );
       }
     } finally {
-      if (!handedOff && scratch != null) {
-        try {
-          await scratch.delete(recursive: true);
-        } on FileSystemException {
-          /* OS temp cache */
-        }
-      }
-      if (mounted) setState(() => _downloadBusy = false);
+      if (mounted) setState(() => _selecting = false);
     }
   }
 
+  Future<void> _download(NasEntry item) => _transfer(
+    () => _queue.enqueueDownload(item, [
+      if (_shared) '共享给我',
+      ..._path.map((e) => e.name),
+      item.name,
+    ]),
+  );
+
   @override
   void dispose() {
+    _queue.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _live.dispose();
     super.dispose();
@@ -310,7 +296,11 @@ class _NasWorkspaceState extends State<NasWorkspace>
     child: LayoutBuilder(
       builder: (context, constraints) {
         final wide = constraints.maxWidth >= 780;
-        final area = _tab == 0 ? _files() : _account();
+        final area = _tab == 0
+            ? _files()
+            : _tab == 1
+            ? _account()
+            : TransferPage(queue: _queue);
         return Scaffold(
           appBar: wide
               ? null
@@ -338,6 +328,10 @@ class _NasWorkspaceState extends State<NasWorkspace>
                       icon: Icon(Icons.person_outline),
                       selectedIcon: Icon(Icons.person),
                       label: '账号',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.swap_vert),
+                      label: '传输',
                     ),
                   ],
                 ),
@@ -413,6 +407,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
         for (final (index, label, icon) in [
           (0, '文件', Icons.folder_outlined),
           (1, '账号', Icons.person_outline),
+          (2, '传输', Icons.swap_vert),
         ])
           Padding(
             padding: const EdgeInsets.only(bottom: 6),
@@ -473,6 +468,26 @@ class _NasWorkspaceState extends State<NasWorkspace>
                       style: _heading(context),
                     ),
                   ),
+                  if (_path.isNotEmpty)
+                    PopupMenuButton<String>(
+                      tooltip: '上传',
+                      icon: const Icon(Icons.upload_outlined),
+                      onSelected: (action) {
+                        final parent = _path.last.id;
+                        final label = _path.map((e) => e.name).join('/');
+                        unawaited(
+                          _transfer(
+                            () => action == 'files'
+                                ? _queue.addFiles(parent)
+                                : _queue.addRule(parent, label),
+                          ),
+                        );
+                      },
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(value: 'files', child: Text('上传文件')),
+                        PopupMenuItem(value: 'auto', child: Text('添加自动上传目录')),
+                      ],
+                    ),
                   IconButton(
                     tooltip: '刷新目录',
                     onPressed: _loading ? null : _load,
@@ -533,7 +548,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
             ],
           ),
         ),
-        if (_loading || _downloadBusy) const LinearProgressIndicator(),
+        if (_loading) const LinearProgressIndicator(),
         if (_listError case final error?)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -624,9 +639,9 @@ class _NasWorkspaceState extends State<NasWorkspace>
               : IconButton(
                   tooltip: '下载 ${entry.name}',
                   icon: const Icon(Icons.download_outlined),
-                  onPressed: offline || _downloadBusy
+                  onPressed: offline || _selecting
                       ? null
-                      : () => _download(entry, context),
+                      : () => _download(entry),
                 ),
           onTap: offline
               ? null
@@ -636,7 +651,7 @@ class _NasWorkspaceState extends State<NasWorkspace>
                   } else if (kind != null) {
                     unawaited(_preview(entry, kind));
                   } else {
-                    unawaited(_download(entry, context));
+                    unawaited(_download(entry));
                   }
                 },
         ),
