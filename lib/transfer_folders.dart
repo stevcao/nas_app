@@ -67,8 +67,9 @@ class TransferFolders {
         final dir = pending.removeLast();
         if (excluded != null) {
           final actual = await dir.resolveSymbolicLinks();
-          if (p.equals(excluded, actual) || p.isWithin(excluded, actual))
+          if (p.equals(excluded, actual) || p.isWithin(excluded, actual)) {
             continue;
+          }
         }
         await for (final entry in dir.list(followLinks: false)) {
           if (entry is Directory) {
